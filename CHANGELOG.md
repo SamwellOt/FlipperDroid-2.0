@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [2.2.1] - 2026-12-31
 
 Second review pass, limited to the app core, security utilities and the network / IP-camera modules.
 
