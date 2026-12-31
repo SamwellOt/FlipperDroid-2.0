@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -45,7 +46,7 @@ fun ReportGeneratorScreen(navController: NavController) {
             TopAppBar(
                 title = { Text("Report Generator") },
                 navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
+                    IconButton(onClick = { navController.navigateUp() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
                     }
                 }
@@ -220,19 +221,19 @@ fun BuildTab(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddFindingForm(viewModel: ReportGeneratorViewModel, onDone: () -> Unit) {
-    var title by remember { mutableStateOf("") }
-    var severity by remember { mutableStateOf(Severity.MEDIUM) }
-    var description by remember { mutableStateOf("") }
-    var impact by remember { mutableStateOf("") }
-    var remediation by remember { mutableStateOf("") }
-    var evidence by remember { mutableStateOf("") }
+    // rememberSaveable : le formulaire est un item de LazyColumn, il est détruit en sortant de l'écran
+    var title by rememberSaveable { mutableStateOf("") }
+    var severity by rememberSaveable { mutableStateOf(Severity.MEDIUM) }
+    var description by rememberSaveable { mutableStateOf("") }
+    var impact by rememberSaveable { mutableStateOf("") }
+    var remediation by rememberSaveable { mutableStateOf("") }
+    var evidence by rememberSaveable { mutableStateOf("") }
 
     Card {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp)
-                .verticalScroll(rememberScrollState())
         ) {
             Text("New Finding", style = MaterialTheme.typography.titleSmall)
 
@@ -381,14 +382,17 @@ fun PreviewTab(viewModel: ReportGeneratorViewModel, generatedReport: String) {
         if (generatedReport.isNotEmpty()) {
             item {
                 Card(modifier = Modifier.heightIn(min = 300.dp)) {
-                    Text(
-                        generatedReport,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp)
-                    )
+                    // Sélectionnable : sans cela le rapport ne peut pas sortir de l'application
+                    SelectionContainer {
+                        Text(
+                            generatedReport,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        )
+                    }
                 }
             }
         }

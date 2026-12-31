@@ -7,6 +7,7 @@ import com.example.flipperdroid.network.PacketSniffer
 import com.example.flipperdroid.util.AppLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -33,8 +34,8 @@ class PacketSnifferViewModel : ViewModel() {
 
     fun addLog(message: String) {
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
-        val newLog = "[$timestamp] $message\n" + _snifferLog.value
-        _snifferLog.value = newLog.take(5000)
+        // update() : appelé depuis le thread de capture et le thread principal.
+        _snifferLog.update { "[$timestamp] $message\n$it".take(5000) }
         AppLog.log("PacketSniffer", message)
     }
 
@@ -72,9 +73,14 @@ class PacketSnifferViewModel : ViewModel() {
     }
 
     fun stopSniffing() {
-        _isSniffing.value = false
+        // _isSniffing repasse à false quand la capture est réellement terminée.
         PacketSniffer.stop()
-        addLog("Sniffing stopped")
+        addLog("Stopping capture…")
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        PacketSniffer.stop()
     }
 
     fun setInterface(iface: String) {

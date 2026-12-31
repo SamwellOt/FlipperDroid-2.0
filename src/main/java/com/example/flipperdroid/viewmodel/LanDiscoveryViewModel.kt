@@ -46,6 +46,9 @@ class LanDiscoveryViewModel(app: Application) : AndroidViewModel(app) {
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
 
+    /** Socket SSDP du scan en cours : fermé par [stop] pour arrêter la réception. */
+    @Volatile private var ssdpSocket: DatagramSocket? = null
+
     /**
      * Services découverts. Écrit par les callbacks NSD, la boucle SSDP (IO) et les
      * bannières (IO) : tout accès passe par synchronized(map).
@@ -72,6 +75,8 @@ class LanDiscoveryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stop() {
         _isScanning.value = false
+        ssdpSocket?.close()
+        ssdpSocket = null
         val toStop = synchronized(listeners) {
             val copy = listeners.toList()
             listeners.clear()
@@ -145,6 +150,7 @@ class LanDiscoveryViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val s = DatagramSocket()
                 socket = s
+                ssdpSocket = s
                 s.soTimeout = 4000
                 val query = (
                     "M-SEARCH * HTTP/1.1\r\n" +
@@ -175,11 +181,11 @@ class LanDiscoveryViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } catch (e: Exception) {
-                _status.value = "SSDP error: ${e.message}"
+                if (socket === ssdpSocket) _status.value = "SSDP error: ${e.message}"
             } finally {
                 // Socket fermé dans tous les cas (y compris en cas d'erreur d'envoi).
                 socket?.close()
-                if (_isScanning.value) {
+                if (_isScanning.value && socket === ssdpSocket) {
                     _status.value = "Found ${synchronized(map) { map.size }} services."
                 }
             }

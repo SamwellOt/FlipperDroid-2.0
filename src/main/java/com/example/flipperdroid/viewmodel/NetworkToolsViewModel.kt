@@ -3,7 +3,10 @@ package com.example.flipperdroid.viewmodel
 import android.annotation.SuppressLint
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -47,6 +50,13 @@ class NetworkToolsViewModel : ViewModel() {
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning
 
+    /** Nombre d'outils en cours : la barre de progression reste tant qu'il en reste un. */
+    private val running = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private fun begin() { running.incrementAndGet(); _isScanning.value = true }
+
+    private fun end() { if (running.decrementAndGet() == 0) _isScanning.value = false }
+
     /**
      * Contexte Android pour accéder aux assets et au dossier interne
      */
@@ -85,8 +95,11 @@ class NetworkToolsViewModel : ViewModel() {
     fun copyNmapToTmp(context: Context): String {
         val internalNmapDir = File(context.filesDir, "nmap")
         return try {
-            // Déjà installé et exécutable : pas de recopie de ~11 Mo à chaque scan.
-            val installed = Runtime.getRuntime().exec(arrayOf("su", "-c", "test -x ${ShellArgs.quote("$NMAP_DIR/nmap")}")).waitFor() == 0
+            // Déjà installé par cette version de l'APK : pas de recopie de ~11 Mo à chaque scan.
+            val stamp = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
+            val stampFile = ShellArgs.quote("$NMAP_DIR/.stamp")
+            val check = "test -x ${ShellArgs.quote("$NMAP_DIR/nmap")} && test \"\$(cat $stampFile)\" = ${ShellArgs.quote(stamp)}"
+            val installed = Runtime.getRuntime().exec(arrayOf("su", "-c", check)).waitFor() == 0
             if (!installed) {
                 if (internalNmapDir.exists()) deleteRecursively(internalNmapDir)
                 internalNmapDir.mkdirs()
@@ -94,7 +107,8 @@ class NetworkToolsViewModel : ViewModel() {
                 if (!File(internalNmapDir, "nmap").exists()) return "ERROR : nmap asset missing from the APK"
                 // Sous-dossier dédié : on ne touche plus aux fichiers des autres apps dans /data/local/tmp.
                 val dir = ShellArgs.quote(NMAP_DIR)
-                val cmd = "mkdir -p $dir && cp -r ${ShellArgs.quote(internalNmapDir.absolutePath)}/. $dir/ && chmod 755 $dir $dir/*"
+                val cmd = "rm -rf $dir && mkdir -p $dir && cp -r ${ShellArgs.quote(internalNmapDir.absolutePath)}/. $dir/ && " +
+                    "chmod 755 $dir $dir/* && printf '%s' ${ShellArgs.quote(stamp)} > $stampFile"
                 val rc = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
                 if (rc != 0) return "ERROR : copy to $NMAP_DIR failed (exit $rc)"
             }
@@ -109,26 +123,18 @@ class NetworkToolsViewModel : ViewModel() {
      * Copie récursivement tout le contenu d'un dossier d'assets vers un dossier de destination
      */
     private fun copyAssetsRecursively(context: Context, assetPath: String, destDir: File) {
-        try {
-            val assets = context.assets.list(assetPath)
-            //Log.d("NMAP_COPY", "Asset path: $assetPath, assets: ${assets?.joinToString(", ") ?: "null"}")
-
-            if (assets == null || assets.isEmpty()) {
-                //Log.d("NMAP_COPY", "Copie du fichier $assetPath vers ${destDir.absolutePath}")
-                val success = copyAssetToFile(context, assetPath, destDir)
-                Log.d("NMAP_COPY", "Résultat de la copie de $assetPath : $success")
-            } else {
-                //Log.d("NMAP_COPY", "Création du dossier ${destDir.absolutePath}")
-                destDir.mkdirs()
-                for (item in assets) {
-                    val newAssetPath = if (assetPath.isEmpty()) item else "$assetPath/$item"
-                    val newDestFile = File(destDir, item)
-                    //Log.d("NMAP_COPY", "Traitement de $newAssetPath vers ${newDestFile.absolutePath}")
-                    copyAssetsRecursively(context, newAssetPath, newDestFile)
-                }
+        // Toute erreur remonte : une installation partielle ne doit pas passer pour réussie.
+        val assets = context.assets.list(assetPath)
+        if (assets == null || assets.isEmpty()) {
+            if (!copyAssetToFile(context, assetPath, destDir)) {
+                throw java.io.IOException("copy of asset $assetPath failed")
             }
-        } catch (e: Exception) {
-            //Log.e("NMAP_COPY", "Erreur lors de la copie de $assetPath : ${e.message}")
+        } else {
+            destDir.mkdirs()
+            for (item in assets) {
+                val newAssetPath = if (assetPath.isEmpty()) item else "$assetPath/$item"
+                copyAssetsRecursively(context, newAssetPath, File(destDir, item))
+            }
         }
     }
 
@@ -183,13 +189,13 @@ class NetworkToolsViewModel : ViewModel() {
      */
     fun ping(host: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isScanning.value = true
+            begin()
             try {
                 val output = StringBuilder()
                 output.append("ping $host\n\n")
 
                 val startTime = System.currentTimeMillis()
-                val address = InetAddress.getByName(host)
+                val address = InetAddress.getByName(host.trim())
                 val isReachable = address.isReachable(5000)
                 val endTime = System.currentTimeMillis()
                 val responseTime = endTime - startTime
@@ -199,22 +205,22 @@ class NetworkToolsViewModel : ViewModel() {
                 if (isReachable) {
                     output.append("Response time: ${responseTime}ms\n")
                 } else {
-                    output.append("Host unreachable\n")
+                    output.append("Host unreachable (without root there is no ICMP: the host may only be filtering the probe)\n")
                 }
 
-                _results.value = _results.value + NetworkResult(
+                _results.update { it + NetworkResult(
                     command = "ping $host",
                     output = output.toString(),
                     isError = !isReachable
-                )
+                ) }
             } catch (e: Exception) {
-                _results.value = _results.value + NetworkResult(
+                _results.update { it + NetworkResult(
                     command = "ping $host",
                     output = "Error: ${e.message}",
                     isError = true
-                )
+                ) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }
@@ -238,13 +244,14 @@ class NetworkToolsViewModel : ViewModel() {
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            _isScanning.value = true
+            begin()
             val openPorts = mutableListOf<Int>()
 
             try {
                 // Résolution unique (auparavant refaite pour chaque port).
-                val address = InetAddress.getByName(host)
+                val address = InetAddress.getByName(host.trim())
                 for (port in startPort..endPort) {
+                    ensureActive()
                     try {
                         // Timeout de connexion explicite : sans lui, un port filtré peut
                         // bloquer le scan très longtemps (timeout TCP par défaut de l'OS).
@@ -263,18 +270,20 @@ class NetworkToolsViewModel : ViewModel() {
                     "Open ports: ${openPorts.joinToString(", ")}"
                 }
 
-                _results.value = _results.value + NetworkResult(
+                _results.update { it + NetworkResult(
                     command = "Port scan $host:$startPort-$endPort",
                     output = output
-                )
+                ) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _results.value = _results.value + NetworkResult(
+                _results.update { it + NetworkResult(
                     command = "Port scan $host",
                     output = e.message ?: "Error during port scan",
                     isError = true
-                )
+                ) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }
@@ -287,33 +296,33 @@ class NetworkToolsViewModel : ViewModel() {
      */
     fun dnsLookup(host: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isScanning.value = true
+            begin()
             try {
-                val addresses = InetAddress.getAllByName(host)
+                val addresses = InetAddress.getAllByName(host.trim())
                 val output = StringBuilder()
                 output.append("DNS lookup results for $host:\n")
                 addresses.forEach { address ->
                     output.append("${address.hostName} -> ${address.hostAddress}\n")
                 }
 
-                _results.value = _results.value + NetworkResult(
+                _results.update { it + NetworkResult(
                     command = "DNS lookup $host",
                     output = output.toString()
-                )
+                ) }
             } catch (e: UnknownHostException) {
-                _results.value = _results.value + NetworkResult(
+                _results.update { it + NetworkResult(
                     command = "DNS lookup $host",
                     output = "Host not found: $host",
                     isError = true
-                )
+                ) }
             } catch (e: Exception) {
-                _results.value = _results.value + NetworkResult(
+                _results.update { it + NetworkResult(
                     command = "DNS lookup $host",
                     output = e.message ?: "Error during DNS lookup",
                     isError = true
-                )
+                ) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }
@@ -326,7 +335,7 @@ class NetworkToolsViewModel : ViewModel() {
      */
     fun traceroute(host: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isScanning.value = true
+            begin()
             // Sans socket ICMP brute (root), Android ne permet pas de faire varier le TTL :
             // ceci n'est PAS un traceroute, seulement un test d'accessibilité TCP de la cible.
             val title = "TCP reachability $host"
@@ -334,7 +343,7 @@ class NetworkToolsViewModel : ViewModel() {
                 val output = StringBuilder()
                 output.append("Note: not a hop-by-hop traceroute (needs raw ICMP / root).\n")
                 output.append("Testing TCP reachability of the target on common ports.\n\n")
-                val targetAddress = InetAddress.getByName(host)
+                val targetAddress = InetAddress.getByName(host.trim())
                 output.append("Target address: ${targetAddress.hostAddress}\n\n")
                 var reachable = false
                 for (port in listOf(80, 443, 22, 53, 21, 25, 110, 143, 993, 995)) {
@@ -362,7 +371,7 @@ class NetworkToolsViewModel : ViewModel() {
             } catch (e: Exception) {
                 _results.update { it + NetworkResult(title, "Error: ${e.message}", isError = true) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }
@@ -389,7 +398,7 @@ class NetworkToolsViewModel : ViewModel() {
             return
         }
         if (_isScanning.value) return
-        _isScanning.value = true
+        begin()
         viewModelScope.launch(Dispatchers.IO) {
             val display = "nmap ${opts.ifEmpty { listOf("-sn") }.joinToString(" ")} $target"
             try {
@@ -404,7 +413,9 @@ class NetworkToolsViewModel : ViewModel() {
                     return@launch
                 }
                 val dir = NMAP_DIR
-                val args = ShellArgs.join(opts.ifEmpty { listOf("-sn") } + target)
+                // nmap refuse une cible IPv6 sans -6.
+                val family = if (':' in target && "-6" !in opts) listOf("-6") else emptyList()
+                val args = ShellArgs.join(family + opts.ifEmpty { listOf("-sn") } + target)
                 // exec : le shell su est remplacé par nmap ; chemin absolu pour pouvoir le tuer.
                 val fullCommand = "cd ${ShellArgs.quote(dir)} && LD_LIBRARY_PATH=${ShellArgs.quote(dir)} " +
                     "RESOLV_CONF=${ShellArgs.quote("$dir/resolv.conf")} NSSWITCH_CONF=${ShellArgs.quote("$dir/nsswitch.conf")} " +
@@ -423,7 +434,8 @@ class NetworkToolsViewModel : ViewModel() {
                 // Process.waitFor(timeout, unit) n'existe qu'en API 26 : attente active bornée.
                 val deadline = System.currentTimeMillis() + NMAP_TIMEOUT_MS
                 var exitCode: Int? = null
-                while (exitCode == null && System.currentTimeMillis() < deadline) {
+                // isActive : un écran fermé (viewModelScope annulé) doit aussi tuer nmap.
+                while (isActive && exitCode == null && System.currentTimeMillis() < deadline) {
                     try { exitCode = process.exitValue() } catch (_: IllegalThreadStateException) { Thread.sleep(200) }
                 }
                 if (exitCode == null) {
@@ -439,7 +451,7 @@ class NetworkToolsViewModel : ViewModel() {
             } catch (e: Exception) {
                 _results.update { it + NetworkResult(display, e.message ?: "Error during nmap execution", isError = true) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }
@@ -456,10 +468,10 @@ class NetworkToolsViewModel : ViewModel() {
      */
     fun wakeOnLan(mac: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isScanning.value = true
+            begin()
             try {
                 val clean = mac.replace("[:\\-\\s]".toRegex(), "")
-                if (clean.length != 12) throw IllegalArgumentException("MAC invalide")
+                if (!clean.matches(Regex("[0-9A-Fa-f]{12}"))) throw IllegalArgumentException("MAC invalide")
                 val macBytes = ByteArray(6) { clean.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
                 val packet = ByteArray(6 + 16 * 6)
                 for (i in 0 until 6) packet[i] = 0xFF.toByte()
@@ -469,11 +481,11 @@ class NetworkToolsViewModel : ViewModel() {
                     socket.broadcast = true
                     socket.send(java.net.DatagramPacket(packet, packet.size, address, 9))
                 }
-                _results.value = _results.value + NetworkResult("Wake-on-LAN $mac", "Magic packet sent to $mac")
+                _results.update { it + NetworkResult("Wake-on-LAN $mac", "Magic packet sent to $mac") }
             } catch (e: Exception) {
-                _results.value = _results.value + NetworkResult("Wake-on-LAN $mac", "Error: ${e.message}", true)
+                _results.update { it + NetworkResult("Wake-on-LAN $mac", "Error: ${e.message}", true) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }
@@ -483,21 +495,25 @@ class NetworkToolsViewModel : ViewModel() {
      */
     fun arpTable() {
         viewModelScope.launch(Dispatchers.IO) {
-            _isScanning.value = true
+            begin()
             try {
                 val output = StringBuilder("Neighbors (IP -> MAC):\n\n")
                 val lines = File("/proc/net/arp").readLines()
+                var count = 0
                 lines.drop(1).forEach { line ->
                     val cols = line.trim().split(Regex("\\s+"))
                     if (cols.size >= 4 && cols[3] != "00:00:00:00:00:00") {
                         output.append("${cols[0]} -> ${cols[3]}\n")
+                        count++
                     }
                 }
-                _results.value = _results.value + NetworkResult("ARP table", output.toString())
+                if (count == 0) output.append("(no entries)\n")
+                _results.update { it + NetworkResult("ARP table", output.toString()) }
             } catch (e: Exception) {
-                _results.value = _results.value + NetworkResult("ARP table", "Error: ${e.message}", true)
+                _results.update { it + NetworkResult("ARP table",
+                    "Cannot read /proc/net/arp (Android 10+ blocks it for apps): ${e.message}", true) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }
@@ -507,10 +523,11 @@ class NetworkToolsViewModel : ViewModel() {
      */
     fun pingSweep(baseIp: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isScanning.value = true
+            begin()
             try {
-                val prefix = baseIp.substringBeforeLast('.', "")
-                if (prefix.isEmpty() || !baseIp.contains('.')) throw IllegalArgumentException("IP invalide")
+                val base = baseIp.trim()
+                if (!ShellArgs.isValidIpv4(base)) throw IllegalArgumentException("IP invalide")
+                val prefix = base.substringBeforeLast('.')
                 val alive = java.util.Collections.synchronizedList(mutableListOf<String>())
                 val threads = (1..254).map { host ->
                     Thread {
@@ -524,11 +541,11 @@ class NetworkToolsViewModel : ViewModel() {
                 val sorted = alive.sortedBy { it.substringAfterLast('.').toIntOrNull() ?: 0 }
                 val output = if (sorted.isEmpty()) "No hosts responded in $prefix.0/24"
                     else "Alive hosts (${sorted.size}):\n" + sorted.joinToString("\n")
-                _results.value = _results.value + NetworkResult("Ping sweep $prefix.0/24", output)
+                _results.update { it + NetworkResult("Ping sweep $prefix.0/24", output) }
             } catch (e: Exception) {
-                _results.value = _results.value + NetworkResult("Ping sweep", "Error: ${e.message}", true)
+                _results.update { it + NetworkResult("Ping sweep", "Error: ${e.message}", true) }
             } finally {
-                _isScanning.value = false
+                end()
             }
         }
     }

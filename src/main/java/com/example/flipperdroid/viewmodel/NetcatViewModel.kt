@@ -34,14 +34,19 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
     private val _httpInfo = MutableStateFlow("")
     val httpInfo: StateFlow<String> = _httpInfo
 
+    /** Connexion ou écoute en cours (même sans client) : permet de l'arrêter. */
+    private val _active = MutableStateFlow(false)
+    val active: StateFlow<Boolean> = _active
+
+    // socket, serverSocket, out et session sont protégés par lock.
+    private val lock = Any()
     private var socket: Socket? = null
     private var serverSocket: ServerSocket? = null
-    private var out: OutputStream? = null
+    @Volatile private var out: OutputStream? = null
+    private var session = 0
     private var connJob: Job? = null
 
-    private var httpServer: ServerSocket? = null
-    @Volatile private var httpRunning = false
-    private var httpThread: Thread? = null
+    @Volatile private var httpServer: ServerSocket? = null
 
     private fun appendLog(line: String) { _log.update { (it + line).takeLast(300) } }
 
@@ -49,39 +54,59 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- TCP client ---
     fun tcpConnect(host: String, port: Int) {
-        if (_connected.value || connJob?.isActive == true) { appendLog("[already connected or connecting]"); return }
+        if (_active.value) { appendLog("[already connected or connecting]"); return }
+        val s = Socket()
+        // Enregistré avant connect() : disconnect() peut ainsi l'interrompre.
+        val id = synchronized(lock) { socket = s; _active.value = true; ++session }
         connJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val s = Socket()
-                s.connect(InetSocketAddress(host, port), 5000)
-                socket = s; out = s.outputStream
-                _connected.value = true
+                s.connect(InetSocketAddress(host.trim(), port), 5000)
+                if (!attach(id, s)) return@launch
                 appendLog("[connected to $host:$port]")
                 readLoop(s)
             } catch (e: Exception) {
-                appendLog("[connect error: ${e.message}]")
-                closeConn()
+                if (isCurrent(id)) appendLog("[connect error: ${e.message}]")
+            } finally {
+                try { s.close() } catch (_: Exception) {}
+                endSession(id)
             }
         }
     }
 
     // --- TCP listener ---
     fun tcpListen(port: Int) {
-        if (_connected.value || connJob?.isActive == true) { appendLog("[busy]"); return }
+        if (_active.value) { appendLog("[busy]"); return }
+        val id = synchronized(lock) { _active.value = true; ++session }
         connJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val srv = ServerSocket(port)
-                serverSocket = srv
+                val registered = synchronized(lock) {
+                    if (id == session) { serverSocket = srv; true } else false
+                }
+                if (!registered) { srv.close(); return@launch }
                 appendLog("[listening on 0.0.0.0:$port]")
                 val c = srv.accept()
-                socket = c; out = c.outputStream
-                _connected.value = true
+                if (!attach(id, c)) return@launch
                 appendLog("[client ${c.inetAddress?.hostAddress} connected]")
                 readLoop(c)
             } catch (e: Exception) {
-                appendLog("[listen error: ${e.message}]")
-                closeConn()
+                if (isCurrent(id)) appendLog("[listen error: ${e.message}]")
+            } finally {
+                endSession(id)
             }
+        }
+    }
+
+    private fun isCurrent(id: Int) = synchronized(lock) { id == session }
+
+    /** Associe le socket à la session ; le ferme si elle a été abandonnée entre-temps. */
+    private fun attach(id: Int, s: Socket): Boolean = synchronized(lock) {
+        if (id != session) {
+            try { s.close() } catch (_: Exception) {}
+            false
+        } else {
+            socket = s; out = s.getOutputStream(); _connected.value = true
+            true
         }
     }
 
@@ -98,8 +123,12 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
         } catch (_: Exception) {
         } finally {
             appendLog("[disconnected]")
-            closeConn()
         }
+    }
+
+    /** Ferme la session [id] si elle est toujours la session courante. */
+    private fun endSession(id: Int) = synchronized(lock) {
+        if (id == session) closeConn()
     }
 
     fun send(text: String) {
@@ -111,17 +140,20 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect() {
+        if (!_active.value) return
+        synchronized(lock) { session++; closeConn() }
         connJob?.cancel(); connJob = null
-        closeConn()
         appendLog("[closed]")
     }
 
+    /** À appeler avec [lock] tenu. */
     private fun closeConn() {
         try { out?.close() } catch (_: Exception) {}
         try { socket?.close() } catch (_: Exception) {}
         try { serverSocket?.close() } catch (_: Exception) {}
         out = null; socket = null; serverSocket = null
         _connected.value = false
+        _active.value = false
     }
 
     // --- UDP ---
@@ -130,7 +162,7 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 DatagramSocket().use { ds ->
                     val data = text.toByteArray(Charsets.UTF_8)
-                    ds.send(DatagramPacket(data, data.size, InetAddress.getByName(host), port))
+                    ds.send(DatagramPacket(data, data.size, InetAddress.getByName(host.trim()), port))
                 }
                 appendLog("[udp -> $host:$port] $text")
             } catch (e: Exception) { appendLog("[udp error: ${e.message}]") }
@@ -139,20 +171,22 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- HTTP file server (serves the app's external files dir) ---
     fun startHttp(port: Int) {
-        if (httpRunning) { appendLog("[http already running]"); return }
+        if (httpServer != null) { appendLog("[http already running]"); return }
         // Seul un sous-dossier dédié est servi : la racine contenait les dumps NFC (clés),
         // les journaux et le wardriving (GPS), exposés sans authentification sur le LAN.
         val root = getApplication<Application>().getExternalFilesDir(null)
             ?: getApplication<Application>().filesDir
         val base = File(root, "served").apply { mkdirs() }
-        httpRunning = true
-        httpThread = Thread {
+        // Créé non lié : stopHttp() peut le fermer à tout moment, même avant bind().
+        val srv = try { ServerSocket() } catch (e: Exception) { _httpInfo.value = "HTTP error: ${e.message}"; return }
+        httpServer = srv
+        Thread {
             try {
-                val srv = ServerSocket(port)
-                httpServer = srv
+                srv.reuseAddress = true
+                srv.bind(InetSocketAddress(port))
                 _httpInfo.value = "http://${localIp()}:$port  (serving ${base.absolutePath} — readable by anyone on this network)"
                 appendLog("[http server on :$port, serving only ${base.name}/]")
-                while (httpRunning) {
+                while (!srv.isClosed) {
                     val client = try { srv.accept() } catch (e: Exception) { break }
                     // Un client muet ne doit pas bloquer le serveur indéfiniment.
                     try { client.soTimeout = 5000; serveHttp(client, base) }
@@ -160,16 +194,19 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
                     finally { try { client.close() } catch (_: Exception) {} }
                 }
             } catch (e: Exception) {
-                _httpInfo.value = "HTTP error: ${e.message}"
-                httpRunning = false
+                // Fermé par stopHttp() : ce n'est pas une erreur.
+                if (httpServer === srv) _httpInfo.value = "HTTP error: ${e.message}"
+            } finally {
+                try { srv.close() } catch (_: Exception) {}
+                if (httpServer === srv) httpServer = null
             }
-        }.apply { start() }
+        }.start()
     }
 
     fun stopHttp() {
-        httpRunning = false
-        try { httpServer?.close() } catch (_: Exception) {}
-        httpServer = null; httpThread = null
+        val srv = httpServer ?: run { _httpInfo.value = ""; return }
+        httpServer = null
+        try { srv.close() } catch (_: Exception) {}
         _httpInfo.value = ""
         appendLog("[http stopped]")
     }
@@ -219,7 +256,10 @@ class NetcatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun localIp(): String {
         try {
-            NetworkInterface.getNetworkInterfaces().toList().forEach { nif ->
+            // Wi-Fi d'abord : l'adresse mobile n'est pas joignable depuis le LAN.
+            NetworkInterface.getNetworkInterfaces().toList()
+                .sortedByDescending { it.name.startsWith("wlan") }
+                .forEach { nif ->
                 nif.inetAddresses.toList().forEach { addr ->
                     if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) return addr.hostAddress ?: "?"
                 }

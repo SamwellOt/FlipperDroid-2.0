@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+Second review pass, limited to the app core, security utilities and the network / IP-camera modules.
+
+### Security & privacy
+- nmap option filter no longer bypassable through `getopt_long_only` forms (`-script=…`, `--scr`, `--oN`, grouped `-noX`, `-m`, `--excludefile`, `--append-output`); interface names can no longer start with `-`.
+- tcpdump: a BPF "filter" starting with `-` is refused (it was read as an option of a root process); stopping a capture now kills the root tcpdump by PID instead of only the `su` client.
+- NFC tags and EMV cards are ignored until the legal terms are accepted; a stale NFC launch intent is not replayed when the app is reopened from Recents.
+- `SecureStore` key creation is synchronized (two concurrent first uses could create two keys and make data unreadable); `FLAG_SECURE` is reference-counted so one secure screen leaving does not unprotect another.
+- TOTP vault: an unreadable/corrupt vault or rejected legacy entries are copied aside before anything overwrites them.
+
+### Fixes
+- Report generator: adding a finding crashed (nested vertical scroll inside a `LazyColumn`); form fields survive scrolling; the preview can be selected and copied.
+- TOTP: secrets written with dashes are accepted, the otpauth issuer is kept in the label, a 1-character secret is rejected.
+- Password generator: every ticked character class is guaranteed, the screen scrolls, the length slider no longer truncates.
+- Network tools: nmap is re-installed after an app update and a failed asset copy is reported; nmap is killed when the screen closes; IPv6 targets get `-6`; port scan is cancellable; invalid port/IP/MAC input is reported instead of silently replaced; results and the progress flag are updated atomically; ARP-table and ping limits on recent Android are explained.
+- Netcat: a waiting listener can be cancelled, UDP send works without a TCP session, sessions no longer close each other, the HTTP server port is not leaked, the Wi-Fi address is preferred in the shown URL.
+- Packet sniffer: lines from `-i any` (tcpdump 4.99+) are parsed; a user stop is no longer reported as an error.
+- IP cameras: the credential audit first checks anonymous access (no more false "default credentials" on open cameras) and reports unreachable / non-ONVIF hosts as inconclusive; SOAP faults with hyphenated prefixes (`SOAP-ENV:`) are detected; RTSP `OPTIONS` 200 is no longer reported as "open"; sockets and HTTP connections are always released.
+- IoT scanner: CoAP is probed over UDP in the common scan; LAN discovery stop really ends the SSDP loop.
+- Home: a double tap no longer stacks a screen twice; About no longer crashes without a browser.
+
 ## [2.2.0] - 2026-11-06
 
 Quality, reliability and security pass driven by `AUDIT_REPORT.md`, plus offensive-capability accuracy fixes.

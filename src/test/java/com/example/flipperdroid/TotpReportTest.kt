@@ -105,6 +105,7 @@ class TotpReportTest {
         assertFalse(TotpGenerator.isValidBase32(""))
         assertFalse(TotpGenerator.isValidBase32("   "))
         assertFalse(TotpGenerator.isValidBase32("====="))
+        assertFalse(TotpGenerator.isValidBase32("A"))                // aucun octet de clé
         assertFalse(TotpGenerator.isValidBase32("JBSWY3DPEHPK3PX1")) // '1' hors alphabet
         assertFalse(TotpGenerator.isValidBase32("JBSW=Y3DP"))        // '=' au milieu
         assertFalse(TotpGenerator.isValidBase32("JBSWY3DPEHPK3PXP!"))

@@ -133,7 +133,8 @@ fun AboutScreen(navController: NavController) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Button(
                             onClick = {
-                                uriHandler.openUri("https://github.com/Jeremiznoo/FlipperDroid/")
+                                // openUri lève une exception si aucun navigateur n'est installé
+                                runCatching { uriHandler.openUri("https://github.com/Jeremiznoo/FlipperDroid/") }
                             },
                             modifier = Modifier.align(Alignment.CenterHorizontally)
                         ) {

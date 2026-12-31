@@ -67,11 +67,13 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
 
         var list: List<TotpAccount> = when {
             decrypted != null -> parseAccounts(decrypted) ?: run {
+                backupVault()
                 Log.e(TAG, "Coffre corrompu : démarrage avec un coffre vide")
                 _error.value = "Coffre corrompu : données ignorées"
                 emptyList()
             }
             hasEncrypted -> {
+                backupVault()
                 Log.e(TAG, "Coffre illisible (clé Keystore perdue ou données altérées)")
                 _error.value = "Coffre illisible (clé Keystore perdue ou données altérées)"
                 emptyList()
@@ -96,7 +98,8 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
                     list.none { it.label == l.label && it.secret == l.secret }
                 }
                 // N'effacer l'ancien stockage que si la nouvelle écriture est vérifiée
-                if (persistList(merged)) {
+                // (et, si des entrées ont été rejetées, qu'une copie chiffrée est conservée)
+                if (persistList(merged) && backupRejectedLegacy(legacyJson, legacy.size)) {
                     try {
                         legacyPrefs.edit().remove(LEGACY_KEY).apply()
                         Log.i(TAG, "Migration du coffre TOTP terminée (${legacy.size} comptes)")
@@ -109,6 +112,27 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         _accounts.value = list
+    }
+
+    /**
+     * Met de côté le coffre chiffré actuel avant qu'un enregistrement ne l'écrase
+     * (échec Keystore peut-être passager, JSON ou entrées invalides).
+     */
+    private fun backupVault() {
+        val prefs = appContext.getSharedPreferences(SecureStore.PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString(STORE_KEY, null) ?: return
+        prefs.edit().putString("${STORE_KEY}_backup_${raw.hashCode()}", raw).apply()
+    }
+
+    /** @return false si des entrées rejetées de l'ancien coffre n'ont pas pu être sauvegardées. */
+    private fun backupRejectedLegacy(json: String, accepted: Int): Boolean = try {
+        if (JSONArray(json).length() > accepted) {
+            SecureStore.putString(appContext, "${STORE_KEY}_legacy_backup", json)
+        }
+        true
+    } catch (e: Exception) {
+        Log.e(TAG, "Sauvegarde de l'ancien coffre impossible", e)
+        false
     }
 
     /**
@@ -126,7 +150,7 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
             }
             val account = TotpAccount(
                 label = o.optString("label", "Account").ifBlank { "Account" },
-                secret = o.optString("secret", ""),
+                secret = cleanSecret(o.optString("secret", "")),
                 digits = o.optInt("digits", 6),
                 period = o.optInt("period", 30),
                 algorithm = o.optString("algorithm", "SHA1")
@@ -134,6 +158,8 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
             val problem = validationError(account)
             if (problem == null) out.add(account) else Log.w(TAG, "Compte ignoré à l'index $i : $problem")
         }
+        // Des entrées rejetées seraient perdues au prochain enregistrement
+        if (out.size < arr.length()) backupVault()
         out
     } catch (e: Exception) {
         Log.e(TAG, "JSON du coffre invalide", e)
@@ -177,6 +203,10 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
         else -> null
     }
 
+    /** Retire les séparateurs d'affichage (espaces, tirets) d'un secret Base32. */
+    private fun cleanSecret(secret: String): String =
+        secret.filterNot { it.isWhitespace() || it == '-' }
+
     private fun fail(message: String): Boolean {
         _error.value = message
         return false
@@ -195,8 +225,10 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
             if (data.type != "totp") {
                 return fail("Type '${data.type}' non pris en charge (TOTP uniquement)")
             }
+            // L'émetteur distingue des comptes portant le même identifiant
+            val issuer = data.issuer?.takeIf { it != data.label }
             account = TotpAccount(
-                label = data.label,
+                label = if (issuer != null) "$issuer: ${data.label}" else data.label,
                 secret = data.secret,
                 digits = data.digits,
                 period = data.period,
@@ -208,7 +240,7 @@ class TotpViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val normalized = account.copy(
-            secret = account.secret.filterNot { it.isWhitespace() }.uppercase(),
+            secret = cleanSecret(account.secret).uppercase(),
             algorithm = TotpGenerator.normalizeAlgorithm(account.algorithm)
         )
         validationError(normalized)?.let { return fail(it) }
