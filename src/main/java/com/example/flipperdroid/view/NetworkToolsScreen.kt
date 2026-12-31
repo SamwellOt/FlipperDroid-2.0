@@ -145,6 +145,7 @@ fun NetworkToolsScreen(
              * Chaque carte lance la commande correspondante si une adresse est renseignee
              */
             LazyColumn(
+                modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
@@ -174,8 +175,9 @@ fun NetworkToolsScreen(
                             if (ipAddress.isNotEmpty()) {
                                 viewModel.scanPorts(
                                     ipAddress,
-                                    startPort.toIntOrNull() ?: 1,
-                                    endPort.toIntOrNull() ?: 1024
+                                    // Saisie non numérique : -1 fait afficher « plage invalide ».
+                                    startPort.trim().toIntOrNull() ?: -1,
+                                    endPort.trim().toIntOrNull() ?: -1
                                 )
                             }
                         },

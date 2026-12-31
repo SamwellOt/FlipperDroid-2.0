@@ -10,9 +10,12 @@ import com.example.flipperdroid.camera.DEFAULT_CAMERA_CREDENTIALS
 import com.example.flipperdroid.camera.IpCamera
 import com.example.flipperdroid.camera.OnvifTools
 import com.example.flipperdroid.util.AppLog
+import com.example.flipperdroid.util.ShellArgs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
@@ -64,9 +67,8 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
 
     /** WS-Discovery : émet un Probe multicast et collecte les caméras ONVIF. */
     fun discover() {
-        if (_isBusy.value) return
+        if (!_isBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            _isBusy.value = true
             _status.value = "WS-Discovery (ONVIF)…"
             var lock: WifiManager.MulticastLock? = null
             try {
@@ -77,25 +79,28 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
                 lock = wifi?.createMulticastLock("flipperdroid-onvif")?.apply {
                     setReferenceCounted(true); acquire()
                 }
-                val socket = DatagramSocket()
-                socket.soTimeout = 4000
-                socket.broadcast = true
-                val probe = OnvifTools.wsDiscoveryProbe("uuid:" + UUID.randomUUID()).toByteArray()
-                val group = InetAddress.getByName(OnvifTools.WS_DISCOVERY_ADDR)
-                socket.send(DatagramPacket(probe, probe.size, group, OnvifTools.WS_DISCOVERY_PORT))
-                val buf = ByteArray(8192)
                 var found = 0
-                while (true) {
-                    val packet = DatagramPacket(buf, buf.size)
-                    try { socket.receive(packet) } catch (e: Exception) { break }
-                    val xml = String(packet.data, 0, packet.length)
-                    val host = packet.address?.hostAddress ?: continue
-                    val xaddrs = OnvifTools.parseXAddrs(xml)
-                    upsert(host) { it.copy(xaddr = xaddrs.firstOrNull() ?: it.xaddr,
-                        vendorHint = if (it.vendorHint.isEmpty()) "ONVIF" else it.vendorHint) }
-                    found++
+                DatagramSocket().use { socket ->
+                    socket.soTimeout = 4000
+                    socket.broadcast = true
+                    val probe = OnvifTools.wsDiscoveryProbe("uuid:" + UUID.randomUUID()).toByteArray()
+                    val group = InetAddress.getByName(OnvifTools.WS_DISCOVERY_ADDR)
+                    socket.send(DatagramPacket(probe, probe.size, group, OnvifTools.WS_DISCOVERY_PORT))
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val packet = DatagramPacket(buf, buf.size)
+                        try { socket.receive(packet) } catch (e: Exception) { break }
+                        val xml = String(packet.data, 0, packet.length)
+                        val host = packet.address?.hostAddress ?: continue
+                        val xaddrs = OnvifTools.parseXAddrs(xml)
+                        // Plusieurs XAddrs possibles (link-local, autre réseau) : préférer celle de l'émetteur.
+                        val xaddr = xaddrs.firstOrNull { it.contains("//$host:") || it.contains("//$host/") }
+                            ?: xaddrs.firstOrNull()
+                        upsert(host) { it.copy(xaddr = xaddr ?: it.xaddr,
+                            vendorHint = if (it.vendorHint.isEmpty()) "ONVIF" else it.vendorHint) }
+                        found++
+                    }
                 }
-                socket.close()
                 _status.value = "WS-Discovery done. ${_cameras.value.size} host(s)."
                 AppLog.log("IpCamera", "WS-Discovery: $found reply/replies")
             } catch (e: Exception) {
@@ -120,13 +125,11 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
      * /24 dérivé de baseIp, puis classification heuristique. Sans root.
      */
     fun scanSubnet(baseIp: String) {
-        if (_isBusy.value) return
+        val base = baseIp.trim()
+        if (!ShellArgs.isValidIpv4(base)) { _status.value = "Invalid IP"; return }
+        if (!_isBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            _isBusy.value = true
-            val prefix = baseIp.substringBeforeLast('.', "")
-            if (prefix.isEmpty() || !baseIp.contains('.')) {
-                _status.value = "Invalid IP"; _isBusy.value = false; return@launch
-            }
+            val prefix = base.substringBeforeLast('.')
             _status.value = "Scanning $prefix.0/24 for camera ports…"
             val hits = java.util.Collections.synchronizedList(mutableListOf<Pair<String, List<Int>>>())
             val threads = (1..254).map { n ->
@@ -181,7 +184,8 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
                     if (n <= 0) "no response" else {
                         val auth = OnvifTools.parseRtspAuth(String(buf, 0, n))
                         when {
-                            auth.status in 200..299 -> "OPEN (no auth) — status ${auth.status}"
+                            // OPTIONS est souvent servi sans auth même si DESCRIBE l'exige.
+                            auth.status in 200..299 -> "OPTIONS answered without auth (status ${auth.status}); the stream may still require it"
                             auth.needsAuth -> "Auth required (${auth.scheme}${if (auth.realm.isNotEmpty()) ", realm=\"${auth.realm}\"" else ""})"
                             else -> "status ${auth.status}"
                         }
@@ -229,13 +233,32 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
      * dictionnaire du module NFC — pour vérifier une config faible, pas plus.
      */
     fun auditDefaultCredentials(host: String, port: Int) {
-        if (_isBusy.value) return
+        if (!_isBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            _isBusy.value = true
             val url = serviceUrl(host, port)
             var hit: CameraCredential? = null
             var faults = 0
+            upsert(host) { it.copy(foundCredentials = "") }
+            // Témoin sans identifiants : si la caméra répond déjà, tout couple « marcherait ».
+            _status.value = "Audit $host: checking anonymous access…"
+            val anon = onvifPost(url, OnvifTools.ACTION_DEVICE_INFO,
+                OnvifTools.getDeviceInformationBody(), "", "")
+            val abort = when {
+                anon.body == null && anon.error != null -> "Audit $host: unreachable (${anon.error})."
+                anon.body != null && isDeviceInfoSuccess(anon) ->
+                    "$host answers GetDeviceInformation WITHOUT authentication; default passwords cannot be verified this way."
+                anon.httpCode != 401 && anon.body?.contains("Envelope") != true ->
+                    "Audit $host: no ONVIF service at $url (HTTP ${anon.httpCode}); nothing tested."
+                else -> null
+            }
+            if (abort != null) {
+                _status.value = abort
+                AppLog.log("IpCamera", "Credential audit $host → not performed")
+                _isBusy.value = false
+                return@launch
+            }
             for ((i, cred) in DEFAULT_CAMERA_CREDENTIALS.withIndex()) {
+                ensureActive()
                 _status.value = "Audit $host (${i + 1}/${DEFAULT_CAMERA_CREDENTIALS.size}): ${cred.username}:${cred.password.ifEmpty { "<empty>" }}"
                 val resp = onvifPost(url, OnvifTools.ACTION_DEVICE_INFO,
                     OnvifTools.getDeviceInformationBody(), cred.username, cred.password)
@@ -243,9 +266,8 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
                     if (resp.error != null) { faults++; if (faults >= 3) break } // hôte injoignable
                     continue
                 }
-                val fault = OnvifTools.soapFaultReason(resp.body)
-                val d = OnvifTools.parseDeviceInformation(resp.body)
-                if (resp.httpCode in 200..299 && fault == null && (d.manufacturer.isNotEmpty() || d.model.isNotEmpty())) {
+                if (isDeviceInfoSuccess(resp)) {
+                    val d = OnvifTools.parseDeviceInformation(resp.body)
                     hit = cred
                     upsert(host) { it.copy(
                         foundCredentials = "${cred.username}:${cred.password.ifEmpty { "<empty>" }} (${cred.vendor})",
@@ -253,12 +275,21 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
                     break
                 }
             }
-            _status.value = if (hit != null)
-                "WEAK: $host accepts default ${hit.username}:${hit.password.ifEmpty { "<empty>" }}"
-            else "No default credentials worked on $host (good, or non-ONVIF/hardened)."
+            _status.value = when {
+                hit != null -> "WEAK: $host accepts default ${hit.username}:${hit.password.ifEmpty { "<empty>" }}"
+                faults >= 3 -> "Audit $host aborted: host stopped answering; result inconclusive."
+                else -> "No default credentials worked on $host (good, or non-ONVIF/hardened)."
+            }
             AppLog.log("IpCamera", "Credential audit $host → ${if (hit != null) "weak default found" else "none"}")
             _isBusy.value = false
         }
+    }
+
+    private fun isDeviceInfoSuccess(resp: OnvifResponse): Boolean {
+        val body = resp.body ?: return false
+        if (resp.httpCode !in 200..299 || OnvifTools.soapFaultReason(body) != null) return false
+        val d = OnvifTools.parseDeviceInformation(body)
+        return d.manufacturer.isNotEmpty() || d.model.isNotEmpty()
     }
 
     // ------------------------------------------------------------------
@@ -332,8 +363,10 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
             OnvifTools.securityHeader(user, pass, nonce, isoUtcNow())
         } else ""
         val envelope = OnvifTools.soapEnvelope(body, header)
+        var connection: HttpURLConnection? = null
         return try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connection = this
                 requestMethod = "POST"
                 connectTimeout = 4000
                 readTimeout = 4000
@@ -345,10 +378,11 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() }
-            conn.disconnect()
             OnvifResponse(code, text)
         } catch (e: Exception) {
-            OnvifResponse(0, null, e.message)
+            OnvifResponse(0, null, e.message ?: e.javaClass.simpleName)
+        } finally {
+            connection?.disconnect()
         }
     }
 
@@ -357,7 +391,9 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
         // XAddr de WS-Discovery si présent (endpoint exact) ; sinon on le construit.
         if (!existing.isNullOrBlank()) return existing
         val path = onvifPath.value.let { if (it.startsWith("/")) it else "/$it" }
-        return "http://$host:$port$path"
+        // Une IPv6 littérale doit être entre crochets dans une URL.
+        val authority = if (host.count { it == ':' } > 1 && !host.startsWith("[")) "[$host]" else host
+        return "http://$authority:$port$path"
     }
 
     fun clear() { _cameras.value = emptyList(); _status.value = "" }
@@ -376,10 +412,13 @@ class IpCameraViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Insère/mies à jour une caméra par hôte, en conservant l'ordre d'apparition. */
     private fun upsert(host: String, transform: (IpCamera) -> IpCamera) {
-        val list = _cameras.value.toMutableList()
-        val idx = list.indexOfFirst { it.host == host }
-        if (idx >= 0) list[idx] = transform(list[idx])
-        else list.add(transform(IpCamera(host)))
-        _cameras.value = list
+        // update() : plusieurs coroutines IO écrivent en parallèle.
+        _cameras.update { current ->
+            val list = current.toMutableList()
+            val idx = list.indexOfFirst { it.host == host }
+            if (idx >= 0) list[idx] = transform(list[idx])
+            else list.add(transform(IpCamera(host)))
+            list
+        }
     }
 }

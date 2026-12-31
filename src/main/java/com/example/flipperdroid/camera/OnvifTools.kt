@@ -72,7 +72,7 @@ object OnvifTools {
      */
     fun parseXAddrs(xml: String): List<String> {
         val out = LinkedHashSet<String>()
-        val regex = Regex("<(?:[A-Za-z0-9]+:)?XAddrs>(.*?)</(?:[A-Za-z0-9]+:)?XAddrs>",
+        val regex = Regex("<(?:[A-Za-z0-9_.-]+:)?XAddrs>(.*?)</(?:[A-Za-z0-9_.-]+:)?XAddrs>",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         for (m in regex.findAll(xml)) {
             m.groupValues[1].trim().split(Regex("\\s+")).forEach { url ->
@@ -239,7 +239,8 @@ object OnvifTools {
             .ifBlank { "SOAP Fault" }
     }
 
-    private val SOAP_FAULT_TAG = Regex("<(\\w+:)?Fault[\\s>]")
+    // Le préfixe peut contenir un tiret (gSOAP : « SOAP-ENV:Fault »).
+    private val SOAP_FAULT_TAG = Regex("<([A-Za-z0-9_.-]+:)?Fault[\\s>]")
 
     // ---------------------------------------------------------------------
     // Utilitaires
@@ -254,7 +255,7 @@ object OnvifTools {
     /** Contenu textuel d'une balise, insensible au préfixe d'espace de noms. */
     private fun tagText(xml: String, local: String): String =
         // Accepte des attributs sur la balise (ex. <env:Text xml:lang="en">).
-        Regex("<(?:[A-Za-z0-9]+:)?$local(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9]+:)?$local>",
+        Regex("<(?:[A-Za-z0-9_.-]+:)?$local(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_.-]+:)?$local>",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
             .find(xml)?.groupValues?.get(1)?.trim() ?: ""
 

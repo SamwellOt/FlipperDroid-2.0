@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.PersistableBundle
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
@@ -27,6 +29,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
+import kotlin.math.roundToInt
 
 /** État de génération du QR code du mot de passe. */
 private sealed interface QrState {
@@ -57,15 +60,22 @@ fun PasswordGeneratorScreen(navController: NavController) {
         val lower = "abcdefghijklmnopqrstuvwxyz"
         val digits = "0123456789"
         val symbols = "!@#${'$'}%^&*()-_=+[]{};:,.<>?/|"
-        var chars = ""
-        if (useUpper) chars += upper
-        if (useLower) chars += lower
-        if (useDigits) chars += digits
-        if (useSymbols) chars += symbols
-        if (chars.isEmpty()) return ""
+        val sets = listOfNotNull(
+            upper.takeIf { useUpper },
+            lower.takeIf { useLower },
+            digits.takeIf { useDigits },
+            symbols.takeIf { useSymbols }
+        )
+        if (sets.isEmpty()) return ""
+        val chars = sets.joinToString("")
         // SecureRandom : générateur cryptographiquement sûr (indispensable pour des mots de passe)
         val rng = SecureRandom()
-        return (1..length).map { chars[rng.nextInt(chars.length)] }.joinToString("")
+        // Tirage uniforme, rejeté tant qu'un jeu coché manque (aucune position privilégiée)
+        var candidate: String
+        do {
+            candidate = (1..length).map { chars[rng.nextInt(chars.length)] }.joinToString("")
+        } while (!sets.all { set -> candidate.any { it in set } })
+        return candidate
     }
 
     // QR code généré hors thread principal ; relancé à chaque nouveau mot de passe
@@ -96,6 +106,7 @@ fun PasswordGeneratorScreen(navController: NavController) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -105,7 +116,7 @@ fun PasswordGeneratorScreen(navController: NavController) {
                 Text("Length: $length", modifier = Modifier.weight(1f))
                 Slider(
                     value = length.toFloat(),
-                    onValueChange = { length = it.toInt() },
+                    onValueChange = { length = it.roundToInt() },
                     valueRange = 8f..64f,
                     steps = 55,
                     modifier = Modifier.weight(2f)

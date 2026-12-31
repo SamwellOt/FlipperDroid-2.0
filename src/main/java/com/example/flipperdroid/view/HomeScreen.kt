@@ -271,7 +271,8 @@ fun HomeScreen(
                 items(items) { feature ->
                     FeatureCard(
                         feature = feature,
-                        onClick = { if (feature.enabled) navController.navigate(feature.route) },
+                        // launchSingleTop : un double appui ne doit pas empiler deux fois le même écran
+                        onClick = { if (feature.enabled) navController.navigate(feature.route) { launchSingleTop = true } },
                         onLongClick = { infoFeature = feature }
                     )
                 }

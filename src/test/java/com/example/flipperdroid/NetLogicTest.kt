@@ -147,6 +147,14 @@ class NetLogicTest {
         assertNull(OnvifTools.soapFaultReason(response))
     }
 
+    @Test
+    fun onvif_fault_with_hyphenated_prefix() {
+        val fault = "<SOAP-ENV:Envelope><SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Reason>" +
+            "<SOAP-ENV:Text xml:lang=\"en\">Not Authorized</SOAP-ENV:Text>" +
+            "</SOAP-ENV:Reason></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+        assertEquals("Not Authorized", OnvifTools.soapFaultReason(fault))
+    }
+
     // --- Classification de la sécurité Wi-Fi ---
 
     @Test

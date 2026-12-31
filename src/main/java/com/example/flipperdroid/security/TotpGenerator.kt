@@ -74,7 +74,8 @@ object TotpGenerator {
         val compact = s.filterNot { it.isWhitespace() }.uppercase()
         val body = compact.trimEnd('=')
         val padding = compact.length - body.length
-        if (body.isEmpty() || padding > 6) return false
+        // Moins de 2 caractères ne donne aucun octet de clé
+        if (body.length < 2 || padding > 6) return false
         return body.all { it in 'A'..'Z' || it in '2'..'7' }
     }
 

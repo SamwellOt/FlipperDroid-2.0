@@ -21,10 +21,26 @@ object PacketSniffer {
     @Volatile
     private var currentProcess: Process? = null
 
+    @Volatile
+    private var currentPid: Int? = null
+
+    @Volatile
+    private var stopRequested = false
+
     /** Stops any in-progress tcpdump capture started by [startTcpdump]. */
     fun stop() {
-        currentProcess?.destroy()
+        val process = currentProcess ?: return
+        val pid = currentPid
+        stopRequested = true
         currentProcess = null
+        currentPid = null
+        // destroy() ne tue que le client su : tcpdump (root) doit être tué par son PID.
+        Thread {
+            if (pid != null) {
+                try { Runtime.getRuntime().exec(arrayOf("su", "-c", "kill $pid")).waitFor() } catch (_: Exception) {}
+            }
+            process.destroy()
+        }.start()
     }
 
     suspend fun startTcpdump(
@@ -34,11 +50,13 @@ object PacketSniffer {
         outputFile: String? = null,
         onPacket: (PacketCapture) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
+        var started: Process? = null
         try {
             if (!ShellArgs.isValidInterface(iface)) {
                 return@withContext Result.failure(IllegalArgumentException("Invalid interface name: $iface"))
             }
-            if (filter.any { it == '\n' || it == '\r' }) {
+            // Un « filtre » commençant par '-' serait lu par tcpdump comme une option (-w, -z…).
+            if (filter.any { it == '\n' || it == '\r' } || filter.trim().startsWith("-")) {
                 return@withContext Result.failure(IllegalArgumentException("Invalid BPF filter"))
             }
             // Chaque argument est quoté : le filtre BPF est passé tel quel à tcpdump
@@ -47,26 +65,37 @@ object PacketSniffer {
             if (outputFile != null) args.addAll(listOf("-w", outputFile))
             if (filter.isNotBlank()) args.add(filter.trim())
 
-            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", ShellArgs.join(args)))
+            // La première ligne de stdout est le PID, conservé par exec : sert à l'arrêt.
+            stopRequested = false
+            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "echo \$\$; exec " + ShellArgs.join(args)))
+            currentPid = null
             currentProcess = process
+            started = process
             val stderr = StringBuffer()
             val errThread = Thread {
                 try { process.errorStream.bufferedReader().forEachLine { stderr.append(it).append('\n') } } catch (_: Exception) {}
             }.apply { isDaemon = true; start() }
 
             val output = StringBuilder()
-            process.inputStream.bufferedReader().use { reader ->
-                while (true) {
-                    val l = reader.readLine() ?: break
-                    parsePacketLine(l)?.let(onPacket)
-                    output.append(l).append("\n")
+            try {
+                process.inputStream.bufferedReader().use { reader ->
+                    currentPid = reader.readLine()?.trim()?.toIntOrNull()
+                    while (true) {
+                        val l = reader.readLine() ?: break
+                        parsePacketLine(l)?.let(onPacket)
+                        output.append(l).append("\n")
+                    }
                 }
+            } catch (e: java.io.IOException) {
+                // destroy() ferme le flux : normal après un arrêt demandé.
+                if (!stopRequested) throw e
             }
+            if (stopRequested) return@withContext Result.success(output.toString())
             val code = process.waitFor()
             errThread.join(1000)
             val err = stderr.toString()
             when {
-                err.contains("not found", true) || err.contains("inaccessible or not found", true) ->
+                code != 0 && err.contains("not found", true) ->
                     Result.failure(IllegalStateException("tcpdump is not installed on this device (it is not bundled with the app)."))
                 code != 0 && output.isEmpty() ->
                     Result.failure(IllegalStateException("tcpdump failed (exit $code): ${err.take(300)}"))
@@ -75,7 +104,11 @@ object PacketSniffer {
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
-            currentProcess = null
+            // Ne pas effacer une capture plus récente.
+            if (started != null && currentProcess === started) {
+                currentProcess = null
+                currentPid = null
+            }
         }
     }
 
@@ -135,7 +168,8 @@ object PacketSniffer {
     }
 
     // En-tête tcpdump -n : "12:00:00.123456 IP 10.0.0.5.443 > 10.0.0.9.51234: Flags [P.], ... length 42"
-    private val HEADER = Regex("""^(\d{2}:\d{2}:\d{2}\.\d+)\s+(IP6?|ARP)\s+(\S+)\s+>\s+(\S+?):\s*(.*)$""")
+    // Avec « -i any », tcpdump >= 4.99 intercale l'interface et le sens : "... wlan0 In IP ..."
+    private val HEADER = Regex("""^(\d{2}:\d{2}:\d{2}\.\d+)\s+(?:\S+\s+(?:In|Out|M|B|P)\s+)?(IP6?|ARP)\s+(\S+)\s+>\s+(\S+?):\s*(.*)$""")
 
     /** Ne retient que les lignes d'en-tête de paquet (pas les lignes de charge utile). */
     fun parsePacketLine(line: String): PacketCapture? {

@@ -125,7 +125,10 @@ class MainActivity : ComponentActivity() {
         // Une recréation (rotation…) relivre la même Intent de lancement : on ne la
         // traite qu'au premier onCreate, puis on la consomme. Sinon un clone armé
         // pourrait se déclencher sur une tag « fantôme » sans nouveau passage.
-        if (savedInstanceState == null) {
+        // Relance depuis les applications récentes : l'Intent NFC d'origine est périmée.
+        if (savedInstanceState == null &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        ) {
             handleNfcIntent(intent)
             setIntent(Intent())
         }
@@ -166,6 +169,10 @@ class MainActivity : ComponentActivity() {
             intent?.action == NfcAdapter.ACTION_TECH_DISCOVERED ||
             intent?.action == NfcAdapter.ACTION_NDEF_DISCOVERED
         ) {
+            // Aucune lecture de tag/carte tant que les conditions légales ne sont pas acceptées
+            val accepted = getSharedPreferences("legal_prefs", MODE_PRIVATE)
+                .getBoolean("legalAccepted", false)
+            if (!accepted) return
             val tag: Tag? = intent.parcelableExtraCompat(NfcAdapter.EXTRA_TAG)
             tag?.let {
                 // Un tag Mifare Classic sera lu par nfcViewModel ; une carte EMV (IsoDep)
@@ -219,7 +226,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         nfcAdapter?.disableForegroundDispatch(this)
-        badUsbViewModel.disconnect()
+        // Sans périphérique connecté, disconnect() écraserait le message d'état par « Disconnected »
+        if (badUsbViewModel.isConnected.value) badUsbViewModel.disconnect()
     }
 
     /**

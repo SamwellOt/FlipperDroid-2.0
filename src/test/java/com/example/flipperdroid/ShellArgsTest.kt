@@ -50,6 +50,26 @@ class ShellArgsTest {
     }
 
     @Test
+    fun nmap_option_bypasses_are_rejected() {
+        listOf(
+            "-script=vuln", "--scr vuln", "--oN x", "-noX x", "-m x", "--excludefile /etc/hosts",
+            "--datad /sdcard", "--append-output", "-resume x", "--iL x"
+        ).forEach { assertNull(it, ShellArgs.splitSafeOptions(it)) }
+        listOf("--open -Pn", "--data-length 10", "--exclude 10.0.0.1", "--version-light -sV", "--osscan-guess -O -n -v")
+            .forEach { assertTrue(it, ShellArgs.splitSafeOptions(it) != null) }
+        assertFalse(ShellArgs.isValidInterface("-w"))
+    }
+
+    @Test
+    fun tcpdump_any_interface_lines_are_parsed() {
+        val p = PacketSniffer.parsePacketLine(
+            "12:00:00.123456 wlan0 Out IP 10.0.0.5.5000 > 10.0.0.9.53: UDP, length 30"
+        )!!
+        assertEquals("10.0.0.5.5000", p.source)
+        assertEquals("UDP", p.protocol)
+    }
+
+    @Test
     fun tcpdump_header_lines_are_parsed_payload_lines_ignored() {
         val p = PacketSniffer.parsePacketLine(
             "12:00:00.123456 IP 10.0.0.5.443 > 10.0.0.9.51234: Flags [P.], seq 1:43, ack 1, win 501, length 42"

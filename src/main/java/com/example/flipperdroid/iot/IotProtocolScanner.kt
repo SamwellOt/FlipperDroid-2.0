@@ -89,7 +89,10 @@ object IotProtocolScanner {
 
         ips.forEach { ip ->
             ports.forEach { (port, service) ->
-                if (isPortOpen(ip, port)) {
+                // CoAP est sur UDP : une connexion TCP ne le détecterait pas.
+                if (port == COAP_PORT) {
+                    if (isCoapOpen(ip)) devices.add(IotDevice(ip, port, "CoAP", "Resource Server", ""))
+                } else if (isPortOpen(ip, port)) {
                     devices.add(IotDevice(ip, port, "TCP", service, ""))
                 }
                 delay(50)

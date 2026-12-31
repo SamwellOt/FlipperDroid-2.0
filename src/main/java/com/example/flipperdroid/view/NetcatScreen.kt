@@ -27,6 +27,8 @@ fun NetcatScreen(
     val connected by viewModel.connected.collectAsState()
     val httpInfo by viewModel.httpInfo.collectAsState()
 
+    val active by viewModel.active.collectAsState()
+
     var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("") }
     var msg by remember { mutableStateOf("") }
@@ -52,16 +54,17 @@ fun NetcatScreen(
             }
             Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val p = port.toIntOrNull()
-                OutlinedButton(onClick = { p?.let { viewModel.tcpConnect(host, it) } }, enabled = !connected && p != null, modifier = Modifier.weight(1f)) { Text("TCP") }
-                OutlinedButton(onClick = { p?.let { viewModel.tcpListen(it) } }, enabled = !connected && p != null, modifier = Modifier.weight(1f)) { Text("Listen") }
+                OutlinedButton(onClick = { p?.let { viewModel.tcpConnect(host, it) } }, enabled = !active && p != null, modifier = Modifier.weight(1f)) { Text("TCP") }
+                OutlinedButton(onClick = { p?.let { viewModel.tcpListen(it) } }, enabled = !active && p != null, modifier = Modifier.weight(1f)) { Text("Listen") }
                 OutlinedButton(onClick = { if (p != null && msg.isNotEmpty()) viewModel.udpSend(host, p, msg) }, enabled = p != null, modifier = Modifier.weight(1f)) { Text("UDP") }
             }
-            if (connected) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(msg, { msg = it }, label = { Text("Message") }, singleLine = true, modifier = Modifier.weight(1f))
-                    Button(onClick = { if (msg.isNotEmpty()) { viewModel.send(msg); msg = "" } }) { Text("Send") }
-                }
-                OutlinedButton(onClick = { viewModel.disconnect() }) { Text("Disconnect") }
+            // Toujours visible : l'envoi UDP n'a pas besoin de connexion TCP.
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(msg, { msg = it }, label = { Text("Message") }, singleLine = true, modifier = Modifier.weight(1f))
+                Button(onClick = { if (msg.isNotEmpty()) { viewModel.send(msg); msg = "" } }, enabled = connected) { Text("Send") }
+            }
+            if (active) {
+                OutlinedButton(onClick = { viewModel.disconnect() }) { Text(if (connected) "Disconnect" else "Cancel") }
             }
 
             HorizontalDivider()

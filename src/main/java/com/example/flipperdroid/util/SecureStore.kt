@@ -27,6 +27,9 @@ object SecureStore {
     private const val IV_LEN = 12
     private const val TAG_BITS = 128
 
+    // Synchronisé : deux premières utilisations concurrentes généreraient deux clés,
+    // la seconde écrasant celle qui a déjà chiffré des données.
+    @Synchronized
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
